@@ -2,27 +2,46 @@ package com.post200m;
 
 import java.awt.Dimension;
 import java.awt.Graphics2D;
+import java.awt.Point;
+import java.awt.Rectangle;
+import java.awt.image.BufferedImage;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import javax.inject.Inject;
 import net.runelite.api.Skill;
+import net.runelite.client.game.SkillIconManager;
 import net.runelite.client.ui.overlay.OverlayPanel;
 import net.runelite.client.ui.overlay.OverlayPosition;
+import net.runelite.client.ui.overlay.components.ComponentOrientation;
+import net.runelite.client.ui.overlay.components.ImageComponent;
 import net.runelite.client.ui.overlay.components.LineComponent;
+import net.runelite.client.ui.overlay.components.PanelComponent;
+import net.runelite.client.ui.overlay.components.SplitComponent;
 import net.runelite.client.ui.overlay.components.TitleComponent;
 import net.runelite.client.util.QuantityFormatter;
 
 class Post200mOverlay extends OverlayPanel
 {
+	private static final int PANEL_WIDTH = 160;
+	private static final int ICON_WIDTH = 30;
+	private static final Point ICON_TEXT_GAP = new Point(6, 0);
+
 	private final Post200mPlugin plugin;
 	private final Post200mConfig config;
+	private final SkillIconManager skillIconManager;
+	private final Map<String, BufferedImage> iconCache = new HashMap<>();
 
 	@Inject
-	Post200mOverlay(Post200mPlugin plugin, Post200mConfig config)
+	Post200mOverlay(Post200mPlugin plugin, Post200mConfig config, SkillIconManager skillIconManager)
 	{
 		super(plugin);
 		this.plugin = plugin;
 		this.config = config;
+		this.skillIconManager = skillIconManager;
 		setPosition(OverlayPosition.TOP_LEFT);
+		// Vertical breathing room between skill rows
+		panelComponent.setGap(new Point(0, 6));
 	}
 
 	@Override
@@ -33,47 +52,93 @@ class Post200mOverlay extends OverlayPanel
 			return null;
 		}
 
-		final Map<Skill, Long> totals = plugin.getTotalXp();
-		if (totals.isEmpty())
+		final List<Skill> skills = plugin.getDisplaySkills();
+		if (skills.isEmpty())
 		{
 			return null;
 		}
 
-		panelComponent.getChildren().add(TitleComponent.builder()
-			.text("Post-200M XP")
-			.build());
+		final Post200mConfig.OverlayDisplay display = config.overlayDisplay();
+		final boolean showGained = display != Post200mConfig.OverlayDisplay.XP_PER_HOUR;
+		final boolean showRates = display != Post200mConfig.OverlayDisplay.XP_GAINED;
 
-		long grand = 0;
-		for (Map.Entry<Skill, Long> entry : totals.entrySet())
+		panelComponent.setPreferredSize(new Dimension(PANEL_WIDTH, 0));
+
+		int rows = 0;
+		for (Skill skill : skills)
 		{
-			final Skill skill = entry.getKey();
-			final long total = entry.getValue();
-			grand += total;
-
-			String right = QuantityFormatter.formatNumber(total);
-			if (config.showSessionXp())
+			if (!plugin.isSkillOnOverlay(skill))
 			{
-				final Long session = plugin.getSessionXp().get(skill);
-				if (session != null)
-				{
-					right += " (+" + QuantityFormatter.formatNumber(session) + ")";
-				}
+				continue;
 			}
 
-			panelComponent.getChildren().add(LineComponent.builder()
-				.left(skill.getName())
-				.right(right)
+			final long session = plugin.getSessionXp().getOrDefault(skill, 0L);
+			final long xpPerHour = showRates ? plugin.getXpPerHour(skill) : -1;
+
+			// XP Tracker style: skill icon on the left, lines beside it
+			final PanelComponent lines = new PanelComponent();
+			lines.setBackgroundColor(null);
+			lines.setBorder(new Rectangle());
+			lines.setPreferredSize(new Dimension(PANEL_WIDTH - ICON_WIDTH - ICON_TEXT_GAP.x, 0));
+
+			if (showGained)
+			{
+				lines.getChildren().add(LineComponent.builder()
+					.left("XP Gained:")
+					.right(QuantityFormatter.formatNumber(session))
+					.build());
+			}
+			if (showRates && xpPerHour >= 0)
+			{
+				lines.getChildren().add(LineComponent.builder()
+					.left("XP/hr:")
+					.right(QuantityFormatter.formatNumber(xpPerHour))
+					.build());
+			}
+
+			if (lines.getChildren().isEmpty())
+			{
+				continue;
+			}
+
+			final boolean singleLine = lines.getChildren().size() == 1;
+			panelComponent.getChildren().add(SplitComponent.builder()
+				.first(new ImageComponent(centeredIcon(skill, singleLine)))
+				.second(lines)
+				.orientation(ComponentOrientation.HORIZONTAL)
+				.gap(ICON_TEXT_GAP)
 				.build());
+			rows++;
 		}
 
-		if (totals.size() > 1)
+		if (rows == 0)
 		{
-			panelComponent.getChildren().add(LineComponent.builder()
-				.left("Total")
-				.right(QuantityFormatter.formatNumber(grand))
-				.build());
+			panelComponent.getChildren().clear();
+			return null;
 		}
+
+		panelComponent.getChildren().add(0, TitleComponent.builder()
+			.text(showGained ? "Post-200M XP" : "Post-200M XP/hr")
+			.build());
 
 		return super.render(graphics);
+	}
+
+	/**
+	 * Skill icons vary in width, which would stagger the text columns beside
+	 * them. Padding each into a fixed-width canvas centers the icon and keeps
+	 * every row's labels and values aligned.
+	 */
+	private BufferedImage centeredIcon(Skill skill, boolean small)
+	{
+		return iconCache.computeIfAbsent(skill.name() + small, k ->
+		{
+			final BufferedImage icon = skillIconManager.getSkillImage(skill, small);
+			final BufferedImage padded = new BufferedImage(ICON_WIDTH, icon.getHeight(), BufferedImage.TYPE_INT_ARGB);
+			final Graphics2D g = padded.createGraphics();
+			g.drawImage(icon, (ICON_WIDTH - icon.getWidth()) / 2, 0, null);
+			g.dispose();
+			return padded;
+		});
 	}
 }

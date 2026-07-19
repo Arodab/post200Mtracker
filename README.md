@@ -8,15 +8,20 @@ plugin accumulates per skill and persists per character (RS profile).
 
 ## Features
 
-- Sidebar panel showing post-200M XP per skill (persisted total + XP gained this
-  session), with a reset button
-- XP/hr per skill, XP Tracker style: idle gaps beyond a configurable cutoff
-  (default 3 minutes) don't count against the rate
-- Optional on-screen overlay with the same totals (off by default)
+- Sidebar panel showing the all-time post-200M XP per skill. All-time totals
+  can never be reset; the session counter and XP/hr can be, via the panel
+  buttons or right-clicking a skill row
+- Optional on-screen overlay (XP Tracker style, with skill icons) showing the
+  resettable session XP and/or XP/hr per skill
+- Checkbox on each panel row controls which skills appear on the overlay;
+  right-click a row to reorder skills
+- XP/hr per skill, XP Tracker style: updates once per game tick, and idle gaps
+  beyond a configurable cutoff (default 3 minutes) don't count against the rate
 - Totals stored per character, surviving client restarts
 - Chat commands:
-  - `::200m` — print tracked totals to the chatbox
-  - `::200mreset` — reset all totals for the current character
+  - `::200m` — print all-time totals to the chatbox
+  - `::200mreset` — wipe the all-time totals. Deliberately command-only, with
+    no button in the UI, so it can't be triggered by a stray click
 
 ## Development
 

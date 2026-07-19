@@ -7,9 +7,15 @@ import java.awt.FontMetrics;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumMap;
+import java.util.EnumSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
 import javax.inject.Inject;
 import javax.swing.SwingUtilities;
 import lombok.Getter;
@@ -21,9 +27,11 @@ import net.runelite.api.Skill;
 import net.runelite.api.events.CommandExecuted;
 import net.runelite.api.events.FakeXpDrop;
 import net.runelite.api.events.GameStateChanged;
+import net.runelite.api.events.GameTick;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ConfigChanged;
+import net.runelite.client.game.SkillIconManager;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.ui.ClientToolbar;
@@ -40,6 +48,8 @@ import net.runelite.client.util.QuantityFormatter;
 public class Post200mPlugin extends Plugin
 {
 	private static final String KEY_PREFIX = "xp_";
+	private static final String KEY_SKILL_ORDER = "skillOrder";
+	private static final String KEY_OVERLAY_HIDDEN = "overlayHidden";
 
 	@Inject
 	private Client client;
@@ -54,16 +64,20 @@ public class Post200mPlugin extends Plugin
 	private ClientToolbar clientToolbar;
 
 	@Inject
+	private SkillIconManager skillIconManager;
+
+	@Inject
 	private Post200mOverlay overlay;
 
 	@Inject
 	private Post200mConfig config;
 
-	// XP gained past 200M, persisted per RS profile (character)
+	// All-time XP gained past 200M, persisted per RS profile (character).
+	// Deliberately has no reset path.
 	@Getter
 	private final Map<Skill, Long> totalXp = new EnumMap<>(Skill.class);
 
-	// XP gained past 200M since login on the current character
+	// Resettable XP counter shown on the overlay ("current session")
 	@Getter
 	private final Map<Skill, Long> sessionXp = new EnumMap<>(Skill.class);
 
@@ -71,10 +85,23 @@ public class Post200mPlugin extends Plugin
 	// Tracker: time between drops counts as active only up to the pause cutoff
 	private final Map<Skill, RateTimer> rateTimers = new EnumMap<>(Skill.class);
 
+	// XP/hr recomputed once per game tick so the display doesn't flicker
+	private final Map<Skill, Long> cachedRates = new EnumMap<>(Skill.class);
+
+	// Display order of skills in the panel and overlay; persisted
+	private final List<Skill> skillOrder = new ArrayList<>();
+
+	// Skills the user has hidden from the overlay; persisted. Storing the
+	// hidden set (not the visible set) makes new skills visible by default.
+	private final Set<Skill> overlayHidden = EnumSet.noneOf(Skill.class);
+
 	private static class RateTimer
 	{
 		long lastDrop;
 		long activeMillis;
+		// XP counted towards the rate; separate from sessionXp so XP/hr can
+		// be reset without touching the session or total figures
+		long xp;
 
 		RateTimer(long now)
 		{
@@ -90,7 +117,9 @@ public class Post200mPlugin extends Plugin
 	@Override
 	protected void startUp()
 	{
-		panel = new Post200mPanel(this, config);
+		loadDisplayPrefs();
+
+		panel = new Post200mPanel(this, config, skillIconManager);
 		navButton = NavigationButton.builder()
 			.tooltip("Post 200M XP Tracker")
 			.icon(createIcon())
@@ -126,6 +155,9 @@ public class Post200mPlugin extends Plugin
 		totalXp.clear();
 		sessionXp.clear();
 		rateTimers.clear();
+		cachedRates.clear();
+		skillOrder.clear();
+		overlayHidden.clear();
 		loadedProfile = null;
 	}
 
@@ -155,11 +187,29 @@ public class Post200mPlugin extends Plugin
 		final RateTimer timer = rateTimers.computeIfAbsent(skill, k -> new RateTimer(now));
 		timer.activeMillis += Math.min(now - timer.lastDrop, pauseMillis());
 		timer.lastDrop = now;
+		timer.xp += xp;
 
 		sessionXp.merge(skill, (long) xp, Long::sum);
 		final long total = totalXp.merge(skill, (long) xp, Long::sum);
 		configManager.setRSProfileConfiguration(Post200mConfig.GROUP, KEY_PREFIX + skill.name(), Long.toString(total));
 		refreshPanel();
+	}
+
+	@Subscribe
+	public void onGameTick(GameTick tick)
+	{
+		cachedRates.clear();
+		final long now = System.currentTimeMillis();
+		final long pause = pauseMillis();
+		for (Map.Entry<Skill, RateTimer> entry : rateTimers.entrySet())
+		{
+			final RateTimer timer = entry.getValue();
+			final long active = timer.activeMillis + Math.min(now - timer.lastDrop, pause);
+			if (active > 0)
+			{
+				cachedRates.put(entry.getKey(), timer.xp * 3_600_000L / active);
+			}
+		}
 	}
 
 	@Subscribe
@@ -180,41 +230,125 @@ public class Post200mPlugin extends Plugin
 				printTotals();
 				break;
 			case "200mreset":
-				reset(true);
+				// Deliberately command-only: all-time totals have no reset
+				// path in the UI, so this can't be hit by a stray click.
+				resetTotals();
 				break;
 		}
 	}
 
-	void requestReset()
+	private void resetTotals()
 	{
-		reset(false);
+		for (Skill skill : Skill.values())
+		{
+			configManager.unsetRSProfileConfiguration(Post200mConfig.GROUP, KEY_PREFIX + skill.name());
+		}
+		totalXp.clear();
+		sessionXp.clear();
+		rateTimers.clear();
+		cachedRates.clear();
+		refreshPanel();
+		message("All-time post-200M XP totals reset for this character.");
 	}
 
 	/**
-	 * XP per hour for a skill this session, or -1 if there is not enough
-	 * data yet to compute a meaningful rate.
+	 * XP per hour for a skill, updated once per game tick, or -1 if no
+	 * rate is available yet.
 	 */
 	long getXpPerHour(Skill skill)
 	{
-		final Long xp = sessionXp.get(skill);
-		final RateTimer timer = rateTimers.get(skill);
-		if (xp == null || timer == null)
-		{
-			return -1;
-		}
-
-		final long active = timer.activeMillis
-			+ Math.min(System.currentTimeMillis() - timer.lastDrop, pauseMillis());
-		if (active < 10_000)
-		{
-			return -1;
-		}
-		return xp * 3_600_000L / active;
+		return cachedRates.getOrDefault(skill, -1L);
 	}
 
-	private long pauseMillis()
+	void resetSession()
 	{
-		return config.pauseRateAfter() * 60_000L;
+		sessionXp.clear();
+		rateTimers.clear();
+		cachedRates.clear();
+		refreshPanel();
+	}
+
+	void resetSkillSession(Skill skill)
+	{
+		sessionXp.remove(skill);
+		rateTimers.remove(skill);
+		cachedRates.remove(skill);
+		refreshPanel();
+	}
+
+	void resetXpPerHour()
+	{
+		rateTimers.clear();
+		cachedRates.clear();
+		refreshPanel();
+	}
+
+	void resetSkillXpPerHour(Skill skill)
+	{
+		rateTimers.remove(skill);
+		cachedRates.remove(skill);
+		refreshPanel();
+	}
+
+	boolean isSkillOnOverlay(Skill skill)
+	{
+		return !overlayHidden.contains(skill);
+	}
+
+	void setSkillOnOverlay(Skill skill, boolean show)
+	{
+		if (show)
+		{
+			overlayHidden.remove(skill);
+		}
+		else
+		{
+			overlayHidden.add(skill);
+		}
+		configManager.setConfiguration(Post200mConfig.GROUP, KEY_OVERLAY_HIDDEN,
+			overlayHidden.stream().map(Enum::name).collect(Collectors.joining(",")));
+	}
+
+	/**
+	 * Skills with tracked XP, in the user's chosen display order. Skills
+	 * without a saved position go at the end in enum order.
+	 */
+	List<Skill> getDisplaySkills()
+	{
+		final List<Skill> result = new ArrayList<>();
+		for (Skill skill : skillOrder)
+		{
+			if (totalXp.containsKey(skill))
+			{
+				result.add(skill);
+			}
+		}
+		for (Skill skill : totalXp.keySet())
+		{
+			if (!result.contains(skill))
+			{
+				result.add(skill);
+			}
+		}
+		return result;
+	}
+
+	void moveSkill(Skill skill, int delta)
+	{
+		final List<Skill> display = getDisplaySkills();
+		final int from = display.indexOf(skill);
+		final int to = from + delta;
+		if (from < 0 || to < 0 || to >= display.size())
+		{
+			return;
+		}
+
+		Collections.swap(display, from, to);
+		skillOrder.clear();
+		skillOrder.addAll(display);
+		configManager.setConfiguration(Post200mConfig.GROUP, KEY_SKILL_ORDER,
+			skillOrder.stream().map(Enum::name).collect(Collectors.joining(",")));
+		refreshPanel();
 	}
 
 	private void updateNavButton()
@@ -240,6 +374,41 @@ public class Post200mPlugin extends Plugin
 		}
 	}
 
+	private void loadDisplayPrefs()
+	{
+		skillOrder.clear();
+		overlayHidden.clear();
+		for (Skill skill : parseSkills(configManager.getConfiguration(Post200mConfig.GROUP, KEY_SKILL_ORDER)))
+		{
+			if (!skillOrder.contains(skill))
+			{
+				skillOrder.add(skill);
+			}
+		}
+		overlayHidden.addAll(parseSkills(configManager.getConfiguration(Post200mConfig.GROUP, KEY_OVERLAY_HIDDEN)));
+	}
+
+	private static List<Skill> parseSkills(String csv)
+	{
+		final List<Skill> result = new ArrayList<>();
+		if (csv == null || csv.isEmpty())
+		{
+			return result;
+		}
+		for (String name : csv.split(","))
+		{
+			try
+			{
+				result.add(Skill.valueOf(name));
+			}
+			catch (IllegalArgumentException ex)
+			{
+				log.debug("Unknown skill in saved prefs: {}", name);
+			}
+		}
+		return result;
+	}
+
 	private void loadTotals()
 	{
 		final String profile = configManager.getRSProfileKey();
@@ -251,6 +420,7 @@ public class Post200mPlugin extends Plugin
 		totalXp.clear();
 		sessionXp.clear();
 		rateTimers.clear();
+		cachedRates.clear();
 		for (Skill skill : Skill.values())
 		{
 			final String saved = configManager.getRSProfileConfiguration(Post200mConfig.GROUP, KEY_PREFIX + skill.name());
@@ -282,30 +452,15 @@ public class Post200mPlugin extends Plugin
 		}
 
 		long grand = 0;
-		for (Map.Entry<Skill, Long> entry : totalXp.entrySet())
+		for (Skill skill : getDisplaySkills())
 		{
-			grand += entry.getValue();
-			message(entry.getKey().getName() + ": " + QuantityFormatter.formatNumber(entry.getValue()) + " xp past 200M");
+			final long total = totalXp.get(skill);
+			grand += total;
+			message(skill.getName() + ": " + QuantityFormatter.formatNumber(total) + " xp past 200M");
 		}
 		if (totalXp.size() > 1)
 		{
 			message("Total: " + QuantityFormatter.formatNumber(grand) + " xp past 200M");
-		}
-	}
-
-	private void reset(boolean announce)
-	{
-		for (Skill skill : Skill.values())
-		{
-			configManager.unsetRSProfileConfiguration(Post200mConfig.GROUP, KEY_PREFIX + skill.name());
-		}
-		totalXp.clear();
-		sessionXp.clear();
-		rateTimers.clear();
-		refreshPanel();
-		if (announce)
-		{
-			message("Post-200M XP totals reset for this character.");
 		}
 	}
 
@@ -326,6 +481,11 @@ public class Post200mPlugin extends Plugin
 		g.drawString("M+", (24 - fm.stringWidth("M+")) / 2, 21);
 		g.dispose();
 		return img;
+	}
+
+	private long pauseMillis()
+	{
+		return config.pauseRateAfter() * 60_000L;
 	}
 
 	@Provides

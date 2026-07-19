@@ -25,7 +25,7 @@ public interface Post200mConfig extends Config
 	@ConfigItem(
 		keyName = "showOverlay",
 		name = "Show overlay",
-		description = "Also show the post-200M XP totals as an on-screen overlay",
+		description = "Also show post-200M XP as an on-screen overlay",
 		position = 1
 	)
 	default boolean showOverlay()
@@ -34,10 +34,41 @@ public interface Post200mConfig extends Config
 	}
 
 	@ConfigItem(
+		keyName = "overlayDisplay",
+		name = "Overlay shows",
+		description = "What the on-screen overlay displays for each skill. XP gained is the resettable session counter; all-time totals stay in the side panel",
+		position = 2
+	)
+	default OverlayDisplay overlayDisplay()
+	{
+		return OverlayDisplay.BOTH;
+	}
+
+	enum OverlayDisplay
+	{
+		XP_GAINED("XP gained"),
+		XP_PER_HOUR("XP/hr"),
+		BOTH("Both");
+
+		private final String displayName;
+
+		OverlayDisplay(String displayName)
+		{
+			this.displayName = displayName;
+		}
+
+		@Override
+		public String toString()
+		{
+			return displayName;
+		}
+	}
+
+	@ConfigItem(
 		keyName = "showSessionXp",
 		name = "Show session XP",
 		description = "Also show XP gained this session next to the totals",
-		position = 2
+		position = 3
 	)
 	default boolean showSessionXp()
 	{
@@ -47,8 +78,8 @@ public interface Post200mConfig extends Config
 	@ConfigItem(
 		keyName = "showXpPerHour",
 		name = "Show XP/hr",
-		description = "Show the XP per hour rate for each skill in the side panel",
-		position = 3
+		description = "Show the XP per hour rate for each skill",
+		position = 4
 	)
 	default boolean showXpPerHour()
 	{
@@ -61,7 +92,7 @@ public interface Post200mConfig extends Config
 		keyName = "pauseRateAfter",
 		name = "Pause rate after",
 		description = "Stop counting time towards XP/hr after this long without gaining XP",
-		position = 4
+		position = 5
 	)
 	default int pauseRateAfter()
 	{
