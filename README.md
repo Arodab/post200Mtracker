@@ -8,13 +8,15 @@ plugin accumulates per skill and persists per character (RS profile).
 
 ## Features
 
-- Overlay showing post-200M XP per skill (persisted total + XP gained this session)
+- Sidebar panel showing post-200M XP per skill (persisted total + XP gained this
+  session), with a reset button
+- XP/hr per skill, XP Tracker style: idle gaps beyond a configurable cutoff
+  (default 3 minutes) don't count against the rate
+- Optional on-screen overlay with the same totals (off by default)
 - Totals stored per character, surviving client restarts
 - Chat commands:
   - `::200m` — print tracked totals to the chatbox
   - `::200mreset` — reset all totals for the current character
-  - `::fakexp <skill> <xp>` — simulate a fake XP drop for testing (must be enabled
-    in the plugin config first, e.g. `::fakexp fishing 110`)
 
 ## Development
 

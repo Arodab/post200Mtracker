@@ -1,10 +1,17 @@
 package com.post200m;
 
 import com.google.inject.Provides;
+import java.awt.Color;
+import java.awt.Font;
+import java.awt.FontMetrics;
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
+import java.awt.image.BufferedImage;
 import java.util.EnumMap;
 import java.util.Map;
 import java.util.Objects;
 import javax.inject.Inject;
+import javax.swing.SwingUtilities;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.ChatMessageType;
@@ -15,10 +22,12 @@ import net.runelite.api.events.CommandExecuted;
 import net.runelite.api.events.FakeXpDrop;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.client.config.ConfigManager;
-import net.runelite.client.eventbus.EventBus;
 import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.ui.ClientToolbar;
+import net.runelite.client.ui.NavigationButton;
 import net.runelite.client.ui.overlay.OverlayManager;
 import net.runelite.client.util.QuantityFormatter;
 
@@ -42,7 +51,7 @@ public class Post200mPlugin extends Plugin
 	private OverlayManager overlayManager;
 
 	@Inject
-	private EventBus eventBus;
+	private ClientToolbar clientToolbar;
 
 	@Inject
 	private Post200mOverlay overlay;
@@ -58,24 +67,65 @@ public class Post200mPlugin extends Plugin
 	@Getter
 	private final Map<Skill, Long> sessionXp = new EnumMap<>(Skill.class);
 
+	// Active-time tracking per skill for XP/hr, mirroring the built-in XP
+	// Tracker: time between drops counts as active only up to the pause cutoff
+	private final Map<Skill, RateTimer> rateTimers = new EnumMap<>(Skill.class);
+
+	private static class RateTimer
+	{
+		long lastDrop;
+		long activeMillis;
+
+		RateTimer(long now)
+		{
+			lastDrop = now;
+		}
+	}
+
+	private Post200mPanel panel;
+	private NavigationButton navButton;
+	private boolean navAdded;
 	private String loadedProfile;
 
 	@Override
 	protected void startUp()
 	{
+		panel = new Post200mPanel(this, config);
+		navButton = NavigationButton.builder()
+			.tooltip("Post 200M XP Tracker")
+			.icon(createIcon())
+			.priority(6)
+			.panel(panel)
+			.build();
+
 		overlayManager.add(overlay);
+		updateNavButton();
+
 		if (client.getGameState() == GameState.LOGGED_IN)
 		{
 			loadTotals();
 		}
+		refreshPanel();
 	}
 
 	@Override
 	protected void shutDown()
 	{
 		overlayManager.remove(overlay);
+		if (navAdded)
+		{
+			clientToolbar.removeNavigation(navButton);
+			navAdded = false;
+		}
+		if (panel != null)
+		{
+			panel.stopTimer();
+		}
+		panel = null;
+		navButton = null;
 		totalXp.clear();
 		sessionXp.clear();
+		rateTimers.clear();
 		loadedProfile = null;
 	}
 
@@ -85,6 +135,7 @@ public class Post200mPlugin extends Plugin
 		if (event.getGameState() == GameState.LOGGED_IN)
 		{
 			loadTotals();
+			refreshPanel();
 		}
 	}
 
@@ -100,9 +151,24 @@ public class Post200mPlugin extends Plugin
 		}
 
 		final Skill skill = event.getSkill();
+		final long now = System.currentTimeMillis();
+		final RateTimer timer = rateTimers.computeIfAbsent(skill, k -> new RateTimer(now));
+		timer.activeMillis += Math.min(now - timer.lastDrop, pauseMillis());
+		timer.lastDrop = now;
+
 		sessionXp.merge(skill, (long) xp, Long::sum);
 		final long total = totalXp.merge(skill, (long) xp, Long::sum);
 		configManager.setRSProfileConfiguration(Post200mConfig.GROUP, KEY_PREFIX + skill.name(), Long.toString(total));
+		refreshPanel();
+	}
+
+	@Subscribe
+	public void onConfigChanged(ConfigChanged event)
+	{
+		if (Post200mConfig.GROUP.equals(event.getGroup()) && "showSidePanel".equals(event.getKey()))
+		{
+			updateNavButton();
+		}
 	}
 
 	@Subscribe
@@ -114,14 +180,63 @@ public class Post200mPlugin extends Plugin
 				printTotals();
 				break;
 			case "200mreset":
-				reset();
+				reset(true);
 				break;
-			case "fakexp":
-				if (config.devCommands())
-				{
-					simulateDrop(event.getArguments());
-				}
-				break;
+		}
+	}
+
+	void requestReset()
+	{
+		reset(false);
+	}
+
+	/**
+	 * XP per hour for a skill this session, or -1 if there is not enough
+	 * data yet to compute a meaningful rate.
+	 */
+	long getXpPerHour(Skill skill)
+	{
+		final Long xp = sessionXp.get(skill);
+		final RateTimer timer = rateTimers.get(skill);
+		if (xp == null || timer == null)
+		{
+			return -1;
+		}
+
+		final long active = timer.activeMillis
+			+ Math.min(System.currentTimeMillis() - timer.lastDrop, pauseMillis());
+		if (active < 10_000)
+		{
+			return -1;
+		}
+		return xp * 3_600_000L / active;
+	}
+
+	private long pauseMillis()
+	{
+		return config.pauseRateAfter() * 60_000L;
+	}
+
+	private void updateNavButton()
+	{
+		if (config.showSidePanel() && !navAdded)
+		{
+			clientToolbar.addNavigation(navButton);
+			navAdded = true;
+		}
+		else if (!config.showSidePanel() && navAdded)
+		{
+			clientToolbar.removeNavigation(navButton);
+			navAdded = false;
+		}
+	}
+
+	private void refreshPanel()
+	{
+		final Post200mPanel p = panel;
+		if (p != null)
+		{
+			SwingUtilities.invokeLater(p::refresh);
 		}
 	}
 
@@ -135,6 +250,7 @@ public class Post200mPlugin extends Plugin
 
 		totalXp.clear();
 		sessionXp.clear();
+		rateTimers.clear();
 		for (Skill skill : Skill.values())
 		{
 			final String saved = configManager.getRSProfileConfiguration(Post200mConfig.GROUP, KEY_PREFIX + skill.name());
@@ -177,7 +293,7 @@ public class Post200mPlugin extends Plugin
 		}
 	}
 
-	private void reset()
+	private void reset(boolean announce)
 	{
 		for (Skill skill : Skill.values())
 		{
@@ -185,32 +301,31 @@ public class Post200mPlugin extends Plugin
 		}
 		totalXp.clear();
 		sessionXp.clear();
-		message("Post-200M XP totals reset for this character.");
-	}
-
-	private void simulateDrop(String[] args)
-	{
-		if (args.length < 2)
+		rateTimers.clear();
+		refreshPanel();
+		if (announce)
 		{
-			message("Usage: ::fakexp <skill> <xp>  (e.g. ::fakexp fishing 110)");
-			return;
-		}
-
-		try
-		{
-			final Skill skill = Skill.valueOf(args[0].toUpperCase());
-			final int xp = Integer.parseInt(args[1]);
-			eventBus.post(new FakeXpDrop(skill, xp));
-		}
-		catch (IllegalArgumentException ex)
-		{
-			message("Unknown skill or invalid xp amount: " + args[0] + " " + args[1]);
+			message("Post-200M XP totals reset for this character.");
 		}
 	}
 
 	private void message(String text)
 	{
 		client.addChatMessage(ChatMessageType.GAMEMESSAGE, "", text, null);
+	}
+
+	private static BufferedImage createIcon()
+	{
+		final BufferedImage img = new BufferedImage(24, 24, BufferedImage.TYPE_INT_ARGB);
+		final Graphics2D g = img.createGraphics();
+		g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+		g.setColor(new Color(255, 152, 31));
+		g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 10));
+		final FontMetrics fm = g.getFontMetrics();
+		g.drawString("200", (24 - fm.stringWidth("200")) / 2, 10);
+		g.drawString("M+", (24 - fm.stringWidth("M+")) / 2, 21);
+		g.dispose();
+		return img;
 	}
 
 	@Provides
