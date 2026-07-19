@@ -8,7 +8,6 @@ import java.awt.Graphics2D;
 import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.List;
@@ -88,6 +87,10 @@ public class Post200mPlugin extends Plugin
 	// XP/hr recomputed once per game tick so the display doesn't flicker
 	private final Map<Skill, Long> cachedRates = new EnumMap<>(Skill.class);
 
+	// Account XP as the game reports it (each skill capped at 200M), sampled
+	// on the client thread so the panel can read it from the EDT
+	private long overallXp;
+
 	// Display order of skills in the panel and overlay; persisted
 	private final List<Skill> skillOrder = new ArrayList<>();
 
@@ -146,10 +149,6 @@ public class Post200mPlugin extends Plugin
 			clientToolbar.removeNavigation(navButton);
 			navAdded = false;
 		}
-		if (panel != null)
-		{
-			panel.stopTimer();
-		}
 		panel = null;
 		navButton = null;
 		totalXp.clear();
@@ -158,6 +157,7 @@ public class Post200mPlugin extends Plugin
 		cachedRates.clear();
 		skillOrder.clear();
 		overlayHidden.clear();
+		overallXp = 0;
 		loadedProfile = null;
 	}
 
@@ -192,12 +192,14 @@ public class Post200mPlugin extends Plugin
 		sessionXp.merge(skill, (long) xp, Long::sum);
 		final long total = totalXp.merge(skill, (long) xp, Long::sum);
 		configManager.setRSProfileConfiguration(Post200mConfig.GROUP, KEY_PREFIX + skill.name(), Long.toString(total));
-		refreshPanel();
+		updatePanel();
 	}
 
 	@Subscribe
 	public void onGameTick(GameTick tick)
 	{
+		overallXp = client.getOverallExperience();
+
 		cachedRates.clear();
 		final long now = System.currentTimeMillis();
 		final long pause = pauseMillis();
@@ -210,6 +212,8 @@ public class Post200mPlugin extends Plugin
 				cachedRates.put(entry.getKey(), timer.xp * 3_600_000L / active);
 			}
 		}
+
+		updatePanel();
 	}
 
 	@Subscribe
@@ -258,6 +262,19 @@ public class Post200mPlugin extends Plugin
 	long getXpPerHour(Skill skill)
 	{
 		return cachedRates.getOrDefault(skill, -1L);
+	}
+
+	/**
+	 * True account XP: what the game reports (capped at 200M per skill) plus
+	 * everything tracked past the cap. 0 when not logged in yet.
+	 */
+	long getTotalAccountXp()
+	{
+		if (overallXp <= 0)
+		{
+			return 0;
+		}
+		return overallXp + totalXp.values().stream().mapToLong(Long::longValue).sum();
 	}
 
 	void resetSession()
@@ -333,17 +350,17 @@ public class Post200mPlugin extends Plugin
 		return result;
 	}
 
-	void moveSkill(Skill skill, int delta)
+	void moveSkillTo(Skill skill, int index)
 	{
 		final List<Skill> display = getDisplaySkills();
 		final int from = display.indexOf(skill);
-		final int to = from + delta;
-		if (from < 0 || to < 0 || to >= display.size())
+		if (from < 0 || index < 0 || index >= display.size() || from == index)
 		{
 			return;
 		}
 
-		Collections.swap(display, from, to);
+		display.remove(from);
+		display.add(index, skill);
 		skillOrder.clear();
 		skillOrder.addAll(display);
 		configManager.setConfiguration(Post200mConfig.GROUP, KEY_SKILL_ORDER,
@@ -371,6 +388,19 @@ public class Post200mPlugin extends Plugin
 		if (p != null)
 		{
 			SwingUtilities.invokeLater(p::refresh);
+		}
+	}
+
+	/**
+	 * Cheap per-tick update; the panel promotes it to a full rebuild if the
+	 * rows themselves changed.
+	 */
+	private void updatePanel()
+	{
+		final Post200mPanel p = panel;
+		if (p != null)
+		{
+			p.update();
 		}
 	}
 

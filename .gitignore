@@ -1,5 +1,8 @@
 .gradle
 build
+
+# Local dev launcher; contains a machine-specific JDK path
+launch-dev-client.cmd
 .idea/
 .project
 .settings/

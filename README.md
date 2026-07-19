@@ -8,13 +8,15 @@ plugin accumulates per skill and persists per character (RS profile).
 
 ## Features
 
-- Sidebar panel showing the all-time post-200M XP per skill. All-time totals
+- Sidebar panel showing the all-time post-200M XP per skill, plus a
+  "Total gained" summary and "Total XP" — the account's true total XP, which
+  the game itself stops counting at 200M per skill. All-time totals
   can never be reset; the session counter and XP/hr can be, via the panel
   buttons or right-clicking a skill row
 - Optional on-screen overlay (XP Tracker style, with skill icons) showing the
   resettable session XP and/or XP/hr per skill
 - Checkbox on each panel row controls which skills appear on the overlay;
-  right-click a row to reorder skills
+  drag rows to reorder them in both the panel and the overlay
 - XP/hr per skill, XP Tracker style: updates once per game tick, and idle gaps
   beyond a configurable cutoff (default 3 minutes) don't count against the rate
 - Totals stored per character, surviving client restarts

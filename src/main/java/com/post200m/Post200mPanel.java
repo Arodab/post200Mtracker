@@ -2,8 +2,17 @@ package com.post200m;
 
 import java.awt.BorderLayout;
 import java.awt.Color;
+import java.awt.Component;
+import java.awt.Cursor;
 import java.awt.GridLayout;
+import java.awt.Point;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
+import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
+import javax.swing.BorderFactory;
 import javax.swing.ImageIcon;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
@@ -12,7 +21,9 @@ import javax.swing.JMenuItem;
 import javax.swing.JPanel;
 import javax.swing.JPopupMenu;
 import javax.swing.SwingConstants;
-import javax.swing.Timer;
+import javax.swing.SwingUtilities;
+import javax.swing.border.Border;
+import javax.swing.border.CompoundBorder;
 import javax.swing.border.EmptyBorder;
 import net.runelite.api.Skill;
 import net.runelite.client.game.SkillIconManager;
@@ -23,12 +34,25 @@ import net.runelite.client.util.QuantityFormatter;
 
 class Post200mPanel extends PluginPanel
 {
+	private static final Border ROW_BORDER = new EmptyBorder(6, 8, 6, 8);
+	private static final Border DROP_BORDER = new CompoundBorder(
+		BorderFactory.createMatteBorder(2, 0, 0, 0, ColorScheme.BRAND_ORANGE),
+		new EmptyBorder(4, 8, 6, 8));
+
 	private final Post200mPlugin plugin;
 	private final Post200mConfig config;
 	private final SkillIconManager skillIconManager;
 	private final JPanel skillList = new JPanel(new GridLayout(0, 1, 0, 4));
-	// Keeps the XP/hr display ticking between drops while the panel is open
-	private final Timer updateTimer = new Timer(1000, e -> refresh());
+	// Draggable rows in display order, for hit-testing a drop position
+	private final List<JPanel> skillRows = new ArrayList<>();
+	// Value labels updated in place each tick, so rows aren't rebuilt
+	private final Map<Skill, JLabel> valueLabels = new EnumMap<>(Skill.class);
+	private final List<Skill> displayedSkills = new ArrayList<>();
+
+	private JPanel dropTarget;
+	private JLabel totalGainedLabel;
+	private JLabel totalXpLabel;
+	private boolean dragging;
 
 	Post200mPanel(Post200mPlugin plugin, Post200mConfig config, SkillIconManager skillIconManager)
 	{
@@ -68,25 +92,68 @@ class Post200mPanel extends PluginPanel
 	public void onActivate()
 	{
 		refresh();
-		updateTimer.start();
 	}
 
-	@Override
-	public void onDeactivate()
+	/**
+	 * Per-tick update: rewrites the numbers on the existing rows, promoting
+	 * to a full rebuild only when the rows themselves need to change.
+	 */
+	void update()
 	{
-		updateTimer.stop();
-	}
+		SwingUtilities.invokeLater(() ->
+		{
+			if (!isShowing() || dragging)
+			{
+				return;
+			}
 
-	void stopTimer()
-	{
-		updateTimer.stop();
+			final long accountXp = plugin.getTotalAccountXp();
+			if (!plugin.getDisplaySkills().equals(displayedSkills)
+				|| (accountXp > 0) != (totalXpLabel != null))
+			{
+				refresh();
+				return;
+			}
+
+			long grand = 0;
+			for (Skill skill : displayedSkills)
+			{
+				final long total = plugin.getTotalXp().getOrDefault(skill, 0L);
+				grand += total;
+				final JLabel label = valueLabels.get(skill);
+				if (label != null)
+				{
+					label.setText(valueText(total, plugin.getSessionXp().get(skill), plugin.getXpPerHour(skill)));
+				}
+			}
+			if (totalGainedLabel != null)
+			{
+				totalGainedLabel.setText(valueText(grand, null, -1));
+			}
+			if (totalXpLabel != null)
+			{
+				totalXpLabel.setText(valueText(accountXp, null, -1));
+			}
+		});
 	}
 
 	void refresh()
 	{
+		if (dragging)
+		{
+			return;
+		}
+
 		skillList.removeAll();
+		skillRows.clear();
+		valueLabels.clear();
+		displayedSkills.clear();
+		dropTarget = null;
+		totalGainedLabel = null;
+		totalXpLabel = null;
 
 		final List<Skill> skills = plugin.getDisplaySkills();
+		displayedSkills.addAll(skills);
 		if (skills.isEmpty())
 		{
 			final JLabel empty = new JLabel("<html>No post-200M XP tracked yet. Gain XP in a skill at 200M and it will show up here.</html>");
@@ -100,12 +167,23 @@ class Post200mPanel extends PluginPanel
 			{
 				final long total = plugin.getTotalXp().getOrDefault(skill, 0L);
 				grand += total;
-				skillList.add(buildSkillRow(skill, total));
+				final JPanel row = buildSkillRow(skill, total);
+				skillRows.add(row);
+				skillList.add(row);
 			}
 			if (skills.size() > 1)
 			{
-				skillList.add(buildTotalRow(grand));
+				totalGainedLabel = buildValueLabel(grand, null, -1);
+				skillList.add(buildSummaryRow("Total gained", totalGainedLabel, null));
 			}
+		}
+
+		final long accountXp = plugin.getTotalAccountXp();
+		if (accountXp > 0)
+		{
+			totalXpLabel = buildValueLabel(accountXp, null, -1);
+			skillList.add(buildSummaryRow("Total XP", totalXpLabel,
+				"All XP on the account, including everything past 200M"));
 		}
 
 		skillList.revalidate();
@@ -115,6 +193,8 @@ class Post200mPanel extends PluginPanel
 	private JPanel buildSkillRow(Skill skill, long total)
 	{
 		final JPanel row = baseRow();
+		row.setToolTipText("Drag to reorder");
+		row.setCursor(Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR));
 
 		final JCheckBox overlayToggle = new JCheckBox();
 		overlayToggle.setSelected(plugin.isSkillOnOverlay(skill));
@@ -136,13 +216,17 @@ class Post200mPanel extends PluginPanel
 		west.add(nameLabel, BorderLayout.CENTER);
 		row.add(west, BorderLayout.WEST);
 
-		row.add(buildValueLabel(total, plugin.getSessionXp().get(skill), plugin.getXpPerHour(skill)), BorderLayout.EAST);
+		final JLabel value = buildValueLabel(total, plugin.getSessionXp().get(skill), plugin.getXpPerHour(skill));
+		valueLabels.put(skill, value);
+		row.add(value, BorderLayout.EAST);
 
-		final JMenuItem moveUp = new JMenuItem("Move up");
-		moveUp.addActionListener(e -> plugin.moveSkill(skill, -1));
-
-		final JMenuItem moveDown = new JMenuItem("Move down");
-		moveDown.addActionListener(e -> plugin.moveSkill(skill, 1));
+		// Drag anywhere on the row except the checkbox, which keeps its click
+		final DragHandler drag = new DragHandler(skill, row);
+		for (Component c : new Component[]{row, west, nameLabel, value})
+		{
+			c.addMouseListener(drag);
+			c.addMouseMotionListener(drag);
+		}
 
 		final JMenuItem resetSession = new JMenuItem("Reset " + skill.getName() + " session");
 		resetSession.addActionListener(e -> plugin.resetSkillSession(skill));
@@ -151,9 +235,6 @@ class Post200mPanel extends PluginPanel
 		resetRate.addActionListener(e -> plugin.resetSkillXpPerHour(skill));
 
 		final JPopupMenu menu = new JPopupMenu();
-		menu.add(moveUp);
-		menu.add(moveDown);
-		menu.addSeparator();
 		menu.add(resetSession);
 		menu.add(resetRate);
 		row.setComponentPopupMenu(menu);
@@ -161,15 +242,15 @@ class Post200mPanel extends PluginPanel
 		return row;
 	}
 
-	private JPanel buildTotalRow(long grand)
+	private JPanel buildSummaryRow(String name, JLabel value, String tooltip)
 	{
 		final JPanel row = baseRow();
+		row.setToolTipText(tooltip);
 
-		final JLabel nameLabel = new JLabel("Total");
+		final JLabel nameLabel = new JLabel(name);
 		nameLabel.setForeground(Color.WHITE);
 		row.add(nameLabel, BorderLayout.WEST);
-
-		row.add(buildValueLabel(grand, null, -1), BorderLayout.EAST);
+		row.add(value, BorderLayout.EAST);
 		return row;
 	}
 
@@ -177,11 +258,19 @@ class Post200mPanel extends PluginPanel
 	{
 		final JPanel row = new JPanel(new BorderLayout());
 		row.setBackground(ColorScheme.DARKER_GRAY_COLOR);
-		row.setBorder(new EmptyBorder(6, 8, 6, 8));
+		row.setBorder(ROW_BORDER);
 		return row;
 	}
 
 	private JLabel buildValueLabel(long total, Long session, long xpPerHour)
+	{
+		final JLabel value = new JLabel(valueText(total, session, xpPerHour), SwingConstants.RIGHT);
+		value.setForeground(Color.WHITE);
+		value.setInheritsPopupMenu(true);
+		return value;
+	}
+
+	private String valueText(long total, Long session, long xpPerHour)
 	{
 		final StringBuilder text = new StringBuilder("<html><div align='right'>")
 			.append(QuantityFormatter.formatNumber(total));
@@ -198,10 +287,95 @@ class Post200mPanel extends PluginPanel
 				.append(" xp/hr</font>");
 		}
 		text.append("</div></html>");
+		return text.toString();
+	}
 
-		final JLabel value = new JLabel(text.toString(), SwingConstants.RIGHT);
-		value.setForeground(Color.WHITE);
-		value.setInheritsPopupMenu(true);
-		return value;
+	/**
+	 * Index of the skill row under a y coordinate in {@link #skillList} space.
+	 */
+	private int rowIndexAt(int y)
+	{
+		for (int i = 0; i < skillRows.size(); i++)
+		{
+			final JPanel row = skillRows.get(i);
+			if (y < row.getY() + row.getHeight())
+			{
+				return i;
+			}
+		}
+		return skillRows.size() - 1;
+	}
+
+	private void setDropTarget(int index)
+	{
+		final JPanel target = index >= 0 && index < skillRows.size() ? skillRows.get(index) : null;
+		if (target == dropTarget)
+		{
+			return;
+		}
+		if (dropTarget != null)
+		{
+			dropTarget.setBorder(ROW_BORDER);
+		}
+		dropTarget = target;
+		if (dropTarget != null)
+		{
+			dropTarget.setBorder(DROP_BORDER);
+		}
+	}
+
+	/**
+	 * Reorders rows by dragging. The list is rebuilt on drop rather than
+	 * during the drag, so the component receiving mouse events stays alive.
+	 */
+	private class DragHandler extends MouseAdapter
+	{
+		private final Skill skill;
+		private final JPanel row;
+		private boolean started;
+
+		DragHandler(Skill skill, JPanel row)
+		{
+			this.skill = skill;
+			this.row = row;
+		}
+
+		@Override
+		public void mouseDragged(MouseEvent e)
+		{
+			if (!SwingUtilities.isLeftMouseButton(e))
+			{
+				return;
+			}
+			if (!started)
+			{
+				started = true;
+				dragging = true;
+				row.setBackground(ColorScheme.DARK_GRAY_HOVER_COLOR);
+			}
+			setDropTarget(rowIndexAt(toListPoint(e).y));
+		}
+
+		@Override
+		public void mouseReleased(MouseEvent e)
+		{
+			if (!started)
+			{
+				return;
+			}
+			started = false;
+			dragging = false;
+
+			final int target = rowIndexAt(toListPoint(e).y);
+			row.setBackground(ColorScheme.DARKER_GRAY_COLOR);
+			setDropTarget(-1);
+			// No-ops when the row didn't move; otherwise triggers a refresh
+			plugin.moveSkillTo(skill, target);
+		}
+
+		private Point toListPoint(MouseEvent e)
+		{
+			return SwingUtilities.convertPoint((Component) e.getSource(), e.getPoint(), skillList);
+		}
 	}
 }

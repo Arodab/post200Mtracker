@@ -42,6 +42,9 @@ class Post200mOverlay extends OverlayPanel
 		setPosition(OverlayPosition.TOP_LEFT);
 		// Vertical breathing room between skill rows
 		panelComponent.setGap(new Point(0, 6));
+		// Padding inside the box: left, top, right, bottom. The extra bottom
+		// keeps the last row's text off the panel edge.
+		panelComponent.setBorder(new Rectangle(6, 5, 6, 9));
 	}
 
 	@Override
