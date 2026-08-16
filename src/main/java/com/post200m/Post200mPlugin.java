@@ -322,6 +322,19 @@ public class Post200mPlugin extends Plugin
 		{
 			overlayHidden.add(skill);
 		}
+		saveOverlayHidden();
+	}
+
+	/** Removes every tracked skill from the overlay (unticks all toggles). */
+	void hideAllFromOverlay()
+	{
+		overlayHidden.addAll(totalXp.keySet());
+		saveOverlayHidden();
+		refreshPanel();
+	}
+
+	private void saveOverlayHidden()
+	{
 		configManager.setConfiguration(Post200mConfig.GROUP, KEY_OVERLAY_HIDDEN,
 			overlayHidden.stream().map(Enum::name).collect(Collectors.joining(",")));
 	}

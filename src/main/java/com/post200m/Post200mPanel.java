@@ -4,6 +4,7 @@ import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
 import java.awt.Cursor;
+import java.awt.Dimension;
 import java.awt.GridLayout;
 import java.awt.Point;
 import java.awt.event.MouseAdapter;
@@ -13,13 +14,18 @@ import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import javax.swing.BorderFactory;
+import javax.swing.Box;
+import javax.swing.BoxLayout;
 import javax.swing.ImageIcon;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
+import javax.swing.JComponent;
 import javax.swing.JLabel;
 import javax.swing.JMenuItem;
 import javax.swing.JPanel;
 import javax.swing.JPopupMenu;
+import javax.swing.JScrollPane;
+import javax.swing.ScrollPaneConstants;
 import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
 import javax.swing.border.Border;
@@ -45,17 +51,27 @@ class Post200mPanel extends PluginPanel
 	private final JPanel skillList = new JPanel(new GridLayout(0, 1, 0, 4));
 	// Draggable rows in display order, for hit-testing a drop position
 	private final List<JPanel> skillRows = new ArrayList<>();
-	// Value labels updated in place each tick, so rows aren't rebuilt
+	// Value labels updated in place each tick, so rows aren't rebuilt.
+	// valueLabels hold the total (+session) on the right; rateLabels hold the
+	// xp/hr line under the skill name on the left.
 	private final Map<Skill, JLabel> valueLabels = new EnumMap<>(Skill.class);
+	private final Map<Skill, JLabel> rateLabels = new EnumMap<>(Skill.class);
 	private final List<Skill> displayedSkills = new ArrayList<>();
+	private static final Color RATE_COLOR = new Color(0x77, 0xc9, 0xa0);
+
+	// Fixed header summary rows, toggled visible when they have a value
+	private final JLabel totalGainedLabel = new JLabel("", SwingConstants.RIGHT);
+	private final JLabel totalXpLabel = new JLabel("", SwingConstants.RIGHT);
+	private JPanel totalGainedRow;
+	private JPanel totalXpRow;
 
 	private JPanel dropTarget;
-	private JLabel totalGainedLabel;
-	private JLabel totalXpLabel;
 	private boolean dragging;
 
 	Post200mPanel(Post200mPlugin plugin, Post200mConfig config, SkillIconManager skillIconManager)
 	{
+		// Manage our own scrolling so the header (totals + buttons) stays pinned at the top.
+		super(false);
 		this.plugin = plugin;
 		this.config = config;
 		this.skillIconManager = skillIconManager;
@@ -64,13 +80,34 @@ class Post200mPanel extends PluginPanel
 		setBackground(ColorScheme.DARK_GRAY_COLOR);
 		setLayout(new BorderLayout(0, 10));
 
+		add(buildHeader(), BorderLayout.NORTH);
+
+		skillList.setBackground(ColorScheme.DARK_GRAY_COLOR);
+		final JScrollPane scroll = new JScrollPane(skillList,
+			ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
+			ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
+		scroll.setBorder(new EmptyBorder(0, 0, 0, 0));
+		scroll.getVerticalScrollBar().setPreferredSize(new Dimension(8, 0));
+		scroll.getVerticalScrollBar().setUnitIncrement(16);
+		scroll.setBackground(ColorScheme.DARK_GRAY_COLOR);
+		scroll.getViewport().setBackground(ColorScheme.DARK_GRAY_COLOR);
+		add(scroll, BorderLayout.CENTER);
+
+		refresh();
+	}
+
+	private JPanel buildHeader()
+	{
+		final JPanel header = new JPanel();
+		header.setLayout(new BoxLayout(header, BoxLayout.Y_AXIS));
+		header.setBackground(ColorScheme.DARK_GRAY_COLOR);
+
 		final JLabel title = new JLabel("Post-200M XP");
 		title.setFont(FontManager.getRunescapeBoldFont());
 		title.setForeground(Color.WHITE);
-		add(title, BorderLayout.NORTH);
-
-		skillList.setBackground(ColorScheme.DARK_GRAY_COLOR);
-		add(skillList, BorderLayout.CENTER);
+		title.setAlignmentX(LEFT_ALIGNMENT);
+		header.add(title);
+		header.add(Box.createVerticalStrut(8));
 
 		final JButton resetSession = new JButton("Reset session");
 		resetSession.setToolTipText("Reset the session XP shown on the overlay; all-time totals are never touched");
@@ -79,13 +116,39 @@ class Post200mPanel extends PluginPanel
 		final JButton resetRate = new JButton("Reset XP/hr");
 		resetRate.addActionListener(e -> plugin.resetXpPerHour());
 
-		final JPanel buttons = new JPanel(new GridLayout(1, 2, 6, 0));
-		buttons.setBackground(ColorScheme.DARK_GRAY_COLOR);
-		buttons.add(resetSession);
-		buttons.add(resetRate);
-		add(buttons, BorderLayout.SOUTH);
+		final JPanel resetRow = new JPanel(new GridLayout(1, 2, 6, 0));
+		resetRow.setBackground(ColorScheme.DARK_GRAY_COLOR);
+		resetRow.add(resetSession);
+		resetRow.add(resetRate);
+		fullWidth(header, resetRow);
+		header.add(Box.createVerticalStrut(4));
 
-		refresh();
+		final JButton clearOverlay = new JButton("Clear overlay");
+		clearOverlay.setToolTipText("Untick every skill from the overlay");
+		clearOverlay.addActionListener(e -> plugin.hideAllFromOverlay());
+		fullWidth(header, clearOverlay);
+		header.add(Box.createVerticalStrut(8));
+
+		totalGainedLabel.setForeground(Color.WHITE);
+		totalXpLabel.setForeground(Color.WHITE);
+		totalGainedRow = buildSummaryRow("Total gained", totalGainedLabel, null);
+		totalXpRow = buildSummaryRow("Total XP", totalXpLabel,
+			"All XP on the account, including everything past 200M");
+		totalGainedRow.setVisible(false);
+		totalXpRow.setVisible(false);
+		fullWidth(header, totalGainedRow);
+		header.add(Box.createVerticalStrut(4));
+		fullWidth(header, totalXpRow);
+
+		return header;
+	}
+
+	/** Adds a component to a vertical box, left-aligned and stretched to full width. */
+	private static void fullWidth(JPanel box, JComponent c)
+	{
+		c.setAlignmentX(LEFT_ALIGNMENT);
+		c.setMaximumSize(new Dimension(Integer.MAX_VALUE, c.getPreferredSize().height));
+		box.add(c);
 	}
 
 	@Override
@@ -96,7 +159,7 @@ class Post200mPanel extends PluginPanel
 
 	/**
 	 * Per-tick update: rewrites the numbers on the existing rows, promoting
-	 * to a full rebuild only when the rows themselves need to change.
+	 * to a full rebuild only when the set of skills changed.
 	 */
 	void update()
 	{
@@ -107,33 +170,27 @@ class Post200mPanel extends PluginPanel
 				return;
 			}
 
-			final long accountXp = plugin.getTotalAccountXp();
-			if (!plugin.getDisplaySkills().equals(displayedSkills)
-				|| (accountXp > 0) != (totalXpLabel != null))
+			if (!plugin.getDisplaySkills().equals(displayedSkills))
 			{
 				refresh();
 				return;
 			}
 
-			long grand = 0;
 			for (Skill skill : displayedSkills)
 			{
 				final long total = plugin.getTotalXp().getOrDefault(skill, 0L);
-				grand += total;
 				final JLabel label = valueLabels.get(skill);
 				if (label != null)
 				{
-					label.setText(valueText(total, plugin.getSessionXp().get(skill), plugin.getXpPerHour(skill)));
+					label.setText(gainedText(total, plugin.getSessionXp().get(skill)));
+				}
+				final JLabel rate = rateLabels.get(skill);
+				if (rate != null)
+				{
+					rate.setText(rateText(plugin.getXpPerHour(skill)));
 				}
 			}
-			if (totalGainedLabel != null)
-			{
-				totalGainedLabel.setText(valueText(grand, null, -1));
-			}
-			if (totalXpLabel != null)
-			{
-				totalXpLabel.setText(valueText(accountXp, null, -1));
-			}
+			updateTotals();
 		});
 	}
 
@@ -147,10 +204,9 @@ class Post200mPanel extends PluginPanel
 		skillList.removeAll();
 		skillRows.clear();
 		valueLabels.clear();
+		rateLabels.clear();
 		displayedSkills.clear();
 		dropTarget = null;
-		totalGainedLabel = null;
-		totalXpLabel = null;
 
 		final List<Skill> skills = plugin.getDisplaySkills();
 		displayedSkills.addAll(skills);
@@ -162,32 +218,42 @@ class Post200mPanel extends PluginPanel
 		}
 		else
 		{
-			long grand = 0;
 			for (Skill skill : skills)
 			{
-				final long total = plugin.getTotalXp().getOrDefault(skill, 0L);
-				grand += total;
-				final JPanel row = buildSkillRow(skill, total);
+				final JPanel row = buildSkillRow(skill, plugin.getTotalXp().getOrDefault(skill, 0L));
 				skillRows.add(row);
 				skillList.add(row);
 			}
-			if (skills.size() > 1)
-			{
-				totalGainedLabel = buildValueLabel(grand, null, -1);
-				skillList.add(buildSummaryRow("Total gained", totalGainedLabel, null));
-			}
 		}
 
-		final long accountXp = plugin.getTotalAccountXp();
-		if (accountXp > 0)
-		{
-			totalXpLabel = buildValueLabel(accountXp, null, -1);
-			skillList.add(buildSummaryRow("Total XP", totalXpLabel,
-				"All XP on the account, including everything past 200M"));
-		}
+		updateTotals();
 
 		skillList.revalidate();
 		skillList.repaint();
+	}
+
+	/** Recomputes the header's Total gained / Total XP rows and their visibility. */
+	private void updateTotals()
+	{
+		long grand = 0;
+		for (Skill skill : displayedSkills)
+		{
+			grand += plugin.getTotalXp().getOrDefault(skill, 0L);
+		}
+		final boolean showGained = displayedSkills.size() > 1;
+		totalGainedRow.setVisible(showGained);
+		if (showGained)
+		{
+			totalGainedLabel.setText(QuantityFormatter.formatNumber(grand));
+		}
+
+		final long accountXp = plugin.getTotalAccountXp();
+		final boolean showXp = accountXp > 0;
+		totalXpRow.setVisible(showXp);
+		if (showXp)
+		{
+			totalXpLabel.setText(QuantityFormatter.formatNumber(accountXp));
+		}
 	}
 
 	private JPanel buildSkillRow(Skill skill, long total)
@@ -209,20 +275,38 @@ class Post200mPanel extends PluginPanel
 		nameLabel.setIconTextGap(6);
 		nameLabel.setInheritsPopupMenu(true);
 
-		final JPanel west = new JPanel(new BorderLayout(4, 0));
-		west.setOpaque(false);
-		west.setInheritsPopupMenu(true);
-		west.add(overlayToggle, BorderLayout.WEST);
-		west.add(nameLabel, BorderLayout.CENTER);
-		row.add(west, BorderLayout.WEST);
+		// XP/hr sits directly under the name, aligned with the skill icon.
+		final JLabel rate = new JLabel(rateText(plugin.getXpPerHour(skill)));
+		rate.setForeground(RATE_COLOR);
+		rate.setInheritsPopupMenu(true);
+		rateLabels.put(skill, rate);
 
-		final JLabel value = buildValueLabel(total, plugin.getSessionXp().get(skill), plugin.getXpPerHour(skill));
+		// Name over XP/hr; the checkbox stays in the row's WEST slot so
+		// BorderLayout keeps it centered against the two lines.
+		final JPanel namePanel = new JPanel();
+		namePanel.setLayout(new BoxLayout(namePanel, BoxLayout.Y_AXIS));
+		namePanel.setOpaque(false);
+		namePanel.setInheritsPopupMenu(true);
+		nameLabel.setAlignmentX(LEFT_ALIGNMENT);
+		rate.setAlignmentX(LEFT_ALIGNMENT);
+		namePanel.add(nameLabel);
+		namePanel.add(rate);
+
+		((BorderLayout) row.getLayout()).setHgap(6);
+		row.add(overlayToggle, BorderLayout.WEST);
+		row.add(namePanel, BorderLayout.CENTER);
+
+		// Total (+session) top-aligned on the right, level with the name
+		final JLabel value = new JLabel(gainedText(total, plugin.getSessionXp().get(skill)), SwingConstants.RIGHT);
+		value.setForeground(Color.WHITE);
+		value.setVerticalAlignment(SwingConstants.TOP);
+		value.setInheritsPopupMenu(true);
 		valueLabels.put(skill, value);
 		row.add(value, BorderLayout.EAST);
 
 		// Drag anywhere on the row except the checkbox, which keeps its click
 		final DragHandler drag = new DragHandler(skill, row);
-		for (Component c : new Component[]{row, west, nameLabel, value})
+		for (Component c : new Component[]{row, namePanel, nameLabel, rate, value})
 		{
 			c.addMouseListener(drag);
 			c.addMouseMotionListener(drag);
@@ -262,32 +346,29 @@ class Post200mPanel extends PluginPanel
 		return row;
 	}
 
-	private JLabel buildValueLabel(long total, Long session, long xpPerHour)
-	{
-		final JLabel value = new JLabel(valueText(total, session, xpPerHour), SwingConstants.RIGHT);
-		value.setForeground(Color.WHITE);
-		value.setInheritsPopupMenu(true);
-		return value;
-	}
-
-	private String valueText(long total, Long session, long xpPerHour)
+	/** Right-column text: total, with the session gain under it when enabled. */
+	private String gainedText(long total, Long session)
 	{
 		final StringBuilder text = new StringBuilder("<html><div align='right'>")
 			.append(QuantityFormatter.formatNumber(total));
 		if (config.showSessionXp() && session != null && session > 0)
 		{
-			text.append(" <font color='#a0a0a0'>(+")
+			text.append("<br><font color='#a0a0a0'>+")
 				.append(QuantityFormatter.formatNumber(session))
-				.append(")</font>");
-		}
-		if (config.showXpPerHour() && xpPerHour >= 0)
-		{
-			text.append("<br><font color='#77c9a0'>")
-				.append(QuantityFormatter.formatNumber(xpPerHour))
-				.append(" xp/hr</font>");
+				.append("</font>");
 		}
 		text.append("</div></html>");
 		return text.toString();
+	}
+
+	/** Left-column XP/hr line shown under the skill name; empty when disabled. */
+	private String rateText(long xpPerHour)
+	{
+		if (!config.showXpPerHour() || xpPerHour < 0)
+		{
+			return "";
+		}
+		return QuantityFormatter.formatNumber(xpPerHour) + " xp/hr";
 	}
 
 	/**

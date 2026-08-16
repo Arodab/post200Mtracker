@@ -1,5 +1,6 @@
 package com.post200m;
 
+import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.Graphics2D;
 import java.awt.Point;
@@ -18,7 +19,6 @@ import net.runelite.client.ui.overlay.components.ImageComponent;
 import net.runelite.client.ui.overlay.components.LineComponent;
 import net.runelite.client.ui.overlay.components.PanelComponent;
 import net.runelite.client.ui.overlay.components.SplitComponent;
-import net.runelite.client.ui.overlay.components.TitleComponent;
 import net.runelite.client.util.QuantityFormatter;
 
 class Post200mOverlay extends OverlayPanel
@@ -26,6 +26,7 @@ class Post200mOverlay extends OverlayPanel
 	private static final int PANEL_WIDTH = 160;
 	private static final int ICON_WIDTH = 30;
 	private static final Point ICON_TEXT_GAP = new Point(6, 0);
+	private static final Color SEPARATOR_COLOR = new Color(255, 255, 255, 40);
 
 	private final Post200mPlugin plugin;
 	private final Post200mConfig config;
@@ -91,17 +92,25 @@ class Post200mOverlay extends OverlayPanel
 					.right(QuantityFormatter.formatNumber(session))
 					.build());
 			}
-			if (showRates && xpPerHour >= 0)
+			if (showRates)
 			{
+				// Always show a value, even 0, so rows don't look ragged when a
+				// skill hasn't gained XP this session (getXpPerHour returns -1).
 				lines.getChildren().add(LineComponent.builder()
 					.left("XP/hr:")
-					.right(QuantityFormatter.formatNumber(xpPerHour))
+					.right(QuantityFormatter.formatNumber(Math.max(0, xpPerHour)))
 					.build());
 			}
 
 			if (lines.getChildren().isEmpty())
 			{
 				continue;
+			}
+
+			// A faint divider between skills; not before the first row.
+			if (rows > 0)
+			{
+				panelComponent.getChildren().add(new SeparatorComponent(PANEL_WIDTH - 12, SEPARATOR_COLOR));
 			}
 
 			final boolean singleLine = lines.getChildren().size() == 1;
@@ -119,10 +128,6 @@ class Post200mOverlay extends OverlayPanel
 			panelComponent.getChildren().clear();
 			return null;
 		}
-
-		panelComponent.getChildren().add(0, TitleComponent.builder()
-			.text(showGained ? "Post-200M XP" : "Post-200M XP/hr")
-			.build());
 
 		return super.render(graphics);
 	}
